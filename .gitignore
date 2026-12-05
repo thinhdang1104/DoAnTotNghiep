@@ -34,3 +34,8 @@ Thumbs.db
 
 # Jupyter
 .ipynb_checkpoints/
+
+# Báo cáo & gói nén nộp bài
+report_workspace/
+Nop_Bao_Cao_DATN/
+*.zip
