@@ -163,13 +163,45 @@
   const OVERVIEW_CLIENT_CACHE_MAX = 30;
   const overviewPageCache = new Map();
   const overviewPrefetchInFlight = new Set();
+  const overviewInFlightPromises = new Map();
   const lostCaseClientCache = new Map();
+  const recordFullImageCache = new Map();
+  const historyPdfClientCache = new Map();
   let cachedStatsData = null;
+  let bgWarmTimer = null;
 
   function clearClientManagementCaches() {
     overviewPageCache.clear();
     overviewPrefetchInFlight.clear();
+    overviewInFlightPromises.clear();
     lostCaseClientCache.clear();
+    historyPdfClientCache.clear();
+    if (bgWarmTimer) {
+      clearTimeout(bgWarmTimer);
+      bgWarmTimer = null;
+    }
+  }
+
+  async function fetchRecordFullImages(recId) {
+    const idNum = Number(recId);
+    if (Number.isNaN(idNum) || idNum <= 0) return null;
+    if (recordFullImageCache.has(idNum)) {
+      return recordFullImageCache.get(idNum);
+    }
+    try {
+      const res = await fetch(`/api/management/record/${idNum}/images`);
+      if (!res.ok) return null;
+      const imgs = await res.json();
+      if (imgs && typeof imgs === "object") {
+        if (recordFullImageCache.size >= 80) {
+          const oldest = recordFullImageCache.keys().next().value;
+          if (oldest !== undefined) recordFullImageCache.delete(oldest);
+        }
+        recordFullImageCache.set(idNum, imgs);
+        return imgs;
+      }
+    } catch (_) {}
+    return null;
   }
 
   function makeOverviewCacheKey(ver, query, statusFilter, page, size, sortBy = "") {
@@ -882,7 +914,11 @@
       const res = await fetch("/api/camera/browser-frame", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cam1_image: img1, cam2_image: img2 }),
+        body: JSON.stringify({
+          cam1_image: img1,
+          cam2_image: img2,
+          known_version: lastRecordsVersion,
+        }),
       });
       if (res.ok) {
         const out = await res.json();
@@ -1607,14 +1643,104 @@
       typeof state.records_version === "number" &&
       state.records_version !== lastRecordsVersion
     ) {
-      const wasUninitialized = lastRecordsVersion < 0;
-      lastRecordsVersion = state.records_version;
-      clearClientManagementCaches();
+      const prevVer = lastRecordsVersion;
+      const newVer = state.records_version;
+      const wasUninitialized = prevVer < 0;
+      const commitEvent = state.latest_commit;
+
       if (
-        (activeViewId === "view-management" || activeViewId === "view-revenue") &&
-        !(wasUninitialized && overviewInFlight)
+        commitEvent &&
+        commitEvent.version === newVer &&
+        commitEvent.record &&
+        prevVer >= 0 &&
+        newVer === prevVer + 1
       ) {
-        fetchManagementOverview();
+        const defaultAllKey = makeOverviewCacheKey(prevVer, "", "all", 1, pageSize, "");
+        const prevAll = overviewPageCache.get(defaultAllKey);
+        lastRecordsVersion = newVer;
+        clearClientManagementCaches();
+
+        if (commitEvent.stats) {
+          cachedStatsData = commitEvent.stats;
+        }
+        if (commitEvent.revenue) {
+          renderRevenueSection(commitEvent.revenue);
+        }
+
+        if (prevAll && Array.isArray(prevAll.records)) {
+          const newRec = commitEvent.record;
+          const newId = Number(newRec["ID"]);
+          const newPlateKey = String(newRec["Biển số"] || "")
+            .replace(/[^A-Z0-9]/gi, "")
+            .toUpperCase();
+
+          const updatedOld = prevAll.records
+            .filter((r) => Number(r["ID"]) !== newId)
+            .map((r) => {
+              const rPlateKey = String(r["Biển số"] || "")
+                .replace(/[^A-Z0-9]/gi, "")
+                .toUpperCase();
+              if (
+                newPlateKey &&
+                rPlateKey === newPlateKey &&
+                String(r.direction_code || "").toUpperCase() === "IN" &&
+                String(r.parking_status_code || "").toUpperCase() === "IN_PARKING"
+              ) {
+                return {
+                  ...r,
+                  parking_status_code: "COMPLETED",
+                  "Trạng thái bãi": "Đã ra bãi",
+                };
+              }
+              return r;
+            });
+
+          const mergedRecords = [newRec, ...updatedOld].slice(0, pageSize);
+          const nextMatched =
+            cachedStatsData && typeof cachedStatsData.total_records === "number"
+              ? cachedStatsData.total_records
+              : (prevAll.matched || 0) + 1;
+          const nextAllPayload = {
+            database_ready: true,
+            database_error: null,
+            stats: cachedStatsData,
+            revenue: cachedRevenueData,
+            matched: nextMatched,
+            page: 1,
+            records: mergedRecords,
+            records_version: newVer,
+          };
+          setOverviewClientCache(
+            makeOverviewCacheKey(newVer, "", "all", 1, pageSize, ""),
+            nextAllPayload
+          );
+
+          const isShowingDefaultAll =
+            activeStatusFilter === "all" &&
+            !((searchPlateInput && searchPlateInput.value) || "").trim() &&
+            currentPage === 1;
+          if (isShowingDefaultAll || activeViewId === "view-recognition") {
+            applyManagementData(nextAllPayload, true);
+          } else if (activeViewId === "view-management") {
+            fetchManagementOverview();
+          }
+          scheduleBackgroundTabWarmup(newVer);
+        } else if (activeViewId === "view-management" || activeViewId === "view-revenue") {
+          fetchManagementOverview();
+        } else {
+          warmDefaultOverview(newVer);
+        }
+      } else {
+        lastRecordsVersion = newVer;
+        clearClientManagementCaches();
+        if (
+          (activeViewId === "view-management" || activeViewId === "view-revenue") &&
+          !(wasUninitialized && overviewInFlight)
+        ) {
+          fetchManagementOverview();
+        } else if (activeViewId === "view-recognition") {
+          warmDefaultOverview(newVer);
+        }
       }
     }
   }
@@ -1622,7 +1748,11 @@
   async function pollCameraStatusOnce() {
     if (isStartingCamera) return;
     try {
-      const res = await fetch("/api/camera/status");
+      const statusUrl =
+        lastRecordsVersion >= 0
+          ? `/api/camera/status?known_version=${lastRecordsVersion}`
+          : "/api/camera/status";
+      const res = await fetch(statusUrl);
       if (!res.ok) throw new Error("HTTP " + res.status);
       const state = await res.json();
       await applyCameraStatus(state);
@@ -2051,6 +2181,31 @@
     );
 
     snapshotModal.classList.remove("hidden");
+
+    const recId = Number(row["ID"]);
+    if (row.is_thumbnail && !Number.isNaN(recId) && recId > 0) {
+      const reqId = lostCaseReqSeq;
+      fetchRecordFullImages(recId).then((imgs) => {
+        if (!imgs || !isLostModalOpen || lostCaseReqSeq !== reqId) return;
+        const fullPlate = imgs.plate_image || "";
+        const fullFace = imgs.face_image || "";
+        row.plate_image = fullPlate || row.plate_image;
+        row.face_image = fullFace || row.face_image;
+        row.is_thumbnail = false;
+        applyImageOrEmptyHint(
+          modalPlateImg,
+          checkinPlateEmpty,
+          fullPlate,
+          "Không có ảnh lưu trữ"
+        );
+        applyImageOrEmptyHint(
+          modalFaceImg,
+          checkinFaceEmpty,
+          fullFace,
+          "Không có ảnh lưu trữ"
+        );
+      });
+    }
   }
 
   function renderLostVehicleModalCase(caseData) {
@@ -2347,6 +2502,19 @@
       const instantCase = computeLostCaseDetails(row, null, row["Biển số"]);
       lostCaseClientCache.set(cacheKey, instantCase);
       renderLostVehicleModalCase(instantCase);
+      if (row.is_thumbnail && !Number.isNaN(recId) && recId > 0) {
+        fetchRecordFullImages(recId).then((imgs) => {
+          if (!imgs || reqId !== lostCaseReqSeq || !isLostModalOpen) return;
+          row.plate_image = imgs.plate_image || row.plate_image;
+          row.face_image = imgs.face_image || row.face_image;
+          row.is_thumbnail = false;
+          const upgradedCase = computeLostCaseDetails(row, null, row["Biển số"]);
+          if (verSnapshot === lastRecordsVersion) {
+            lostCaseClientCache.set(cacheKey, upgradedCase);
+          }
+          renderLostVehicleModalCase(upgradedCase);
+        });
+      }
       return;
     }
 
@@ -2365,6 +2533,37 @@
         );
         lostCaseClientCache.set(cacheKey, instantInCase);
         renderLostVehicleModalCase(instantInCase);
+        if (row.is_thumbnail || linkedCheckout.is_thumbnail) {
+          Promise.all([
+            row.is_thumbnail ? fetchRecordFullImages(recId) : Promise.resolve(null),
+            linkedCheckout.is_thumbnail
+              ? fetchRecordFullImages(linkedCheckout["ID"])
+              : Promise.resolve(null),
+          ]).then(([inImgs, outImgs]) => {
+            if (reqId !== lostCaseReqSeq || !isLostModalOpen) return;
+            if (inImgs) {
+              row.plate_image = inImgs.plate_image || row.plate_image;
+              row.face_image = inImgs.face_image || row.face_image;
+              row.is_thumbnail = false;
+            }
+            if (outImgs) {
+              linkedCheckout.plate_image =
+                outImgs.plate_image || linkedCheckout.plate_image;
+              linkedCheckout.face_image =
+                outImgs.face_image || linkedCheckout.face_image;
+              linkedCheckout.is_thumbnail = false;
+            }
+            const upgradedInCase = computeLostCaseDetails(
+              row,
+              linkedCheckout,
+              row["Biển số"]
+            );
+            if (verSnapshot === lastRecordsVersion) {
+              lostCaseClientCache.set(cacheKey, upgradedInCase);
+            }
+            renderLostVehicleModalCase(upgradedInCase);
+          });
+        }
         return;
       }
     }
@@ -2382,6 +2581,37 @@
         );
         lostCaseClientCache.set(cacheKey, instantLinkedCase);
         renderLostVehicleModalCase(instantLinkedCase);
+        if (row.is_thumbnail || linkedCheckin.is_thumbnail) {
+          Promise.all([
+            linkedCheckin.is_thumbnail
+              ? fetchRecordFullImages(linkedCheckin["ID"])
+              : Promise.resolve(null),
+            row.is_thumbnail ? fetchRecordFullImages(recId) : Promise.resolve(null),
+          ]).then(([inImgs, outImgs]) => {
+            if (reqId !== lostCaseReqSeq || !isLostModalOpen) return;
+            if (inImgs) {
+              linkedCheckin.plate_image =
+                inImgs.plate_image || linkedCheckin.plate_image;
+              linkedCheckin.face_image =
+                inImgs.face_image || linkedCheckin.face_image;
+              linkedCheckin.is_thumbnail = false;
+            }
+            if (outImgs) {
+              row.plate_image = outImgs.plate_image || row.plate_image;
+              row.face_image = outImgs.face_image || row.face_image;
+              row.is_thumbnail = false;
+            }
+            const upgradedLinkedCase = computeLostCaseDetails(
+              linkedCheckin,
+              row,
+              row["Biển số"]
+            );
+            if (verSnapshot === lastRecordsVersion) {
+              lostCaseClientCache.set(cacheKey, upgradedLinkedCase);
+            }
+            renderLostVehicleModalCase(upgradedLinkedCase);
+          });
+        }
         return;
       }
     }
@@ -2664,6 +2894,7 @@
     params.set("page", String(nextPage));
     params.set("page_size", String(size));
     params.set("include_revenue", "false");
+    params.set("thumbnails", "1");
 
     overviewPrefetchInFlight.add(nextKey);
     fetch(`/api/management/overview?${params.toString()}`)
@@ -2680,6 +2911,100 @@
       .finally(() => {
         overviewPrefetchInFlight.delete(nextKey);
       });
+  }
+
+  function scheduleBackgroundTabWarmup(ver) {
+    if (typeof ver !== "number" || ver < 0 || ver !== lastRecordsVersion) return;
+    if (bgWarmTimer) {
+      clearTimeout(bgWarmTimer);
+      bgWarmTimer = null;
+    }
+    const size = pageSize;
+    bgWarmTimer = setTimeout(async () => {
+      bgWarmTimer = null;
+      const filters = ["in_parking", "direction_in", "direction_out"];
+      for (const st of filters) {
+        if (lastRecordsVersion !== ver) return;
+        const key = makeOverviewCacheKey(ver, "", st, 1, size, "");
+        if (overviewPageCache.has(key) || overviewPrefetchInFlight.has(key)) continue;
+        overviewPrefetchInFlight.add(key);
+        try {
+          const url = `/api/management/overview?status=${encodeURIComponent(
+            st
+          )}&page=1&page_size=${size}&include_revenue=false&thumbnails=1`;
+          const res = await fetch(url);
+          if (!res.ok) continue;
+          const data = await res.json();
+          if (data && !data.database_error) {
+            const dataVer =
+              typeof data.records_version === "number" ? data.records_version : ver;
+            if (dataVer === lastRecordsVersion) {
+              setOverviewClientCache(key, data);
+            }
+          }
+        } catch (_) {
+        } finally {
+          overviewPrefetchInFlight.delete(key);
+        }
+      }
+      if (lastRecordsVersion === ver) {
+        const allKey = makeOverviewCacheKey(ver, "", "all", 1, size, "");
+        const allData = overviewPageCache.get(allKey);
+        if (allData) {
+          prefetchNextOverviewPage(ver, "", "all", 1, size, allData.matched, "");
+        }
+      }
+    }, 350);
+  }
+
+  async function warmDefaultOverview(expectedVer) {
+    const ver = typeof expectedVer === "number" ? expectedVer : lastRecordsVersion;
+    const size = pageSize;
+    const key = ver >= 0 ? makeOverviewCacheKey(ver, "", "all", 1, size, "") : null;
+    if (key && overviewPageCache.has(key) && cachedRevenueData) {
+      scheduleBackgroundTabWarmup(ver);
+      return;
+    }
+    const url = `/api/management/overview?page=1&page_size=${size}&include_revenue=true&thumbnails=1`;
+    let pending = overviewInFlightPromises.get(url);
+    if (!pending) {
+      pending = fetch(url)
+        .then((res) => (res.ok ? res.json() : null))
+        .finally(() => {
+          overviewInFlightPromises.delete(url);
+        });
+      overviewInFlightPromises.set(url, pending);
+    }
+    try {
+      const data = await pending;
+      if (!data || data.database_error) return;
+      const dataVer =
+        typeof data.records_version === "number" ? data.records_version : ver;
+      if (typeof data.records_version === "number") {
+        lastRecordsVersion = data.records_version;
+      }
+      if (data.revenue) {
+        cachedRevenueData = data.revenue;
+      }
+      if (dataVer >= 0) {
+        setOverviewClientCache(
+          makeOverviewCacheKey(dataVer, "", "all", 1, size, ""),
+          data
+        );
+      }
+      const isDefaultAll =
+        activeStatusFilter === "all" &&
+        !((searchPlateInput && searchPlateInput.value) || "").trim() &&
+        currentPage === 1;
+      if (activeViewId === "view-revenue") {
+        applyManagementData(data, false);
+      } else if (isDefaultAll || activeViewId === "view-recognition") {
+        applyManagementData(data, true);
+      }
+      if (dataVer >= 0) {
+        scheduleBackgroundTabWarmup(dataVer);
+      }
+    } catch (_) {}
   }
 
   function updateDirectionSortHeaderUI() {
@@ -2763,7 +3088,8 @@
       }
       params.set("page", String(requestedPage));
       params.set("page_size", String(requestedSize));
-      params.set("include_revenue", "false");
+      params.set("include_revenue", isRevenueOnly || !cachedRevenueData ? "true" : "false");
+      params.set("thumbnails", "1");
       setHistoryTableLoading(true);
     }
     const qs = params.toString();
@@ -2771,11 +3097,23 @@
 
     overviewInFlight = true;
     try {
-      const res = await fetch(url);
+      let data = null;
+      if (!forceNetwork && overviewInFlightPromises.has(url)) {
+        data = await overviewInFlightPromises.get(url);
+      } else {
+        const reqPromise = fetch(url)
+          .then((res) => {
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            return res.json();
+          })
+          .finally(() => {
+            overviewInFlightPromises.delete(url);
+          });
+        overviewInFlightPromises.set(url, reqPromise);
+        data = await reqPromise;
+      }
       if (reqSeq !== overviewReqSeq) return;
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      const data = await res.json();
-      if (reqSeq !== overviewReqSeq) return;
+      if (!data) throw new Error("Empty overview response");
       if (typeof data.records_version === "number") {
         if (data.records_version !== lastRecordsVersion) {
           clearClientManagementCaches();
@@ -2804,6 +3142,9 @@
           data.matched,
           sortBy
         );
+        if (!query && statusFilter === "all" && resolvedPage === 1 && !sortBy) {
+          scheduleBackgroundTabWarmup(lastRecordsVersion);
+        }
       }
     } catch (_) {
       if (reqSeq !== overviewReqSeq) return;
@@ -2861,7 +3202,7 @@
     return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
 
-  function openPrintablePdfDocument(docTitle, bodyHtml) {
+  function openPrintablePdfDocument(docTitle, bodyHtml, existingWin = null) {
     const fullHtml = `<!DOCTYPE html>
 <html lang="vi">
 <head>
@@ -3010,7 +3351,9 @@
 </html>`;
 
     const printWin =
-      typeof window.open === "function"
+      existingWin && !existingWin.closed
+        ? existingWin
+        : typeof window.open === "function"
         ? window.open("", "_blank", "width=980,height=740")
         : null;
     if (printWin && printWin.document) {
@@ -3068,7 +3411,31 @@
 
   async function exportHistoryPdfReport() {
     if (btnExportHistoryPdf && btnExportHistoryPdf.disabled) return null;
-    if (btnExportHistoryPdf) btnExportHistoryPdf.disabled = true;
+    const origPdfBtnHtml = btnExportHistoryPdf ? btnExportHistoryPdf.innerHTML : "";
+    if (btnExportHistoryPdf) {
+      btnExportHistoryPdf.disabled = true;
+      btnExportHistoryPdf.textContent = "Đang tạo PDF...";
+    }
+
+    const searchQuery = ((searchPlateInput && searchPlateInput.value) || "").trim();
+    const pdfCacheKey = `${lastRecordsVersion}|${searchQuery}|${activeStatusFilter}|${activeDirectionSort}`;
+    let preOpenedWin = null;
+    if (!historyPdfClientCache.has(pdfCacheKey) && typeof window.open === "function") {
+      try {
+        preOpenedWin = window.open("", "_blank", "width=980,height=740");
+        if (preOpenedWin && preOpenedWin.document) {
+          preOpenedWin.document.open();
+          preOpenedWin.document.write(
+            '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Đang tạo báo cáo PDF...</title>' +
+              '<style>body{font-family:system-ui,-apple-system,sans-serif;padding:40px;color:#0f172a;background:#fff}</style>' +
+              "</head><body><p>Đang chuẩn bị báo cáo PDF, vui lòng chờ trong giây lát...</p></body></html>"
+          );
+          preOpenedWin.document.close();
+        }
+      } catch (_) {
+        preOpenedWin = null;
+      }
+    }
 
     try {
       const filterNameMap = {
@@ -3078,33 +3445,46 @@
         direction_out: "Lượt ra bãi",
       };
       const filterLabel = filterNameMap[activeStatusFilter] || "Tất cả bản ghi";
-      const searchQuery = ((searchPlateInput && searchPlateInput.value) || "").trim();
       const inParkingVal = (statInParking && statInParking.textContent) || "0";
       const todayVal = (statTodayRecords && statTodayRecords.textContent) || "0";
       const totalVal = (statTotalRecords && statTotalRecords.textContent) || "0";
 
       let recordsForPdf = cachedHistoryRecords;
       let totalMatchedForPdf = cachedMatchedCount || cachedHistoryRecords.length;
-      try {
-        const params = new URLSearchParams();
-        if (searchQuery) params.set("q", searchQuery);
-        if (activeStatusFilter && activeStatusFilter !== "all") {
-          params.set("status", activeStatusFilter);
-        }
-        if (activeStatusFilter === "direction_out" && activeDirectionSort) {
-          params.set("sort", activeDirectionSort);
-        }
-        params.set("limit", "200");
-        const res = await fetch(`/api/management/overview?${params.toString()}`);
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data.records)) {
-            recordsForPdf = data.records;
-            totalMatchedForPdf =
-              typeof data.matched === "number" ? data.matched : data.records.length;
+      if (historyPdfClientCache.has(pdfCacheKey)) {
+        const cachedPdf = historyPdfClientCache.get(pdfCacheKey);
+        recordsForPdf = cachedPdf.records;
+        totalMatchedForPdf = cachedPdf.matched;
+      } else {
+        try {
+          const params = new URLSearchParams();
+          if (searchQuery) params.set("q", searchQuery);
+          if (activeStatusFilter && activeStatusFilter !== "all") {
+            params.set("status", activeStatusFilter);
           }
-        }
-      } catch (_) {}
+          if (activeStatusFilter === "direction_out" && activeDirectionSort) {
+            params.set("sort", activeDirectionSort);
+          }
+          params.set("limit", "200");
+          params.set("include_revenue", "false");
+          params.set("thumbnails", "1");
+          const res = await fetch(`/api/management/overview?${params.toString()}`);
+          if (res.ok) {
+            const data = await res.json();
+            if (Array.isArray(data.records)) {
+              recordsForPdf = data.records;
+              totalMatchedForPdf =
+                typeof data.matched === "number" ? data.matched : data.records.length;
+              if (lastRecordsVersion >= 0) {
+                historyPdfClientCache.set(pdfCacheKey, {
+                  records: recordsForPdf,
+                  matched: totalMatchedForPdf,
+                });
+              }
+            }
+          }
+        } catch (_) {}
+      }
 
       const rowsHtml =
         recordsForPdf.length === 0
@@ -3187,9 +3567,12 @@
         </table>
       `;
 
-      return openPrintablePdfDocument("Bao_Cao_Lich_Su_Bai_Xe", bodyHtml);
+      return openPrintablePdfDocument("Bao_Cao_Lich_Su_Bai_Xe", bodyHtml, preOpenedWin);
     } finally {
-      if (btnExportHistoryPdf) btnExportHistoryPdf.disabled = false;
+      if (btnExportHistoryPdf) {
+        btnExportHistoryPdf.innerHTML = origPdfBtnHtml;
+        btnExportHistoryPdf.disabled = false;
+      }
     }
   }
 
@@ -3380,4 +3763,5 @@
   renderDeviceSelects();
   refreshCamControlButtons();
   pollCameraStatusOnce();
+  warmDefaultOverview(-1);
 })();

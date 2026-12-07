@@ -1,11 +1,14 @@
+import base64
 import math
 import os
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import cv2
 import mysql.connector
 from mysql.connector import Error as MySQLError
+import numpy as np
 from dotenv import load_dotenv
 
 from face_service import (
@@ -440,6 +443,36 @@ def format_match_label(
     return "Chưa đối chiếu" if has_embedding else "-"
 
 
+def _make_thumbnail_data_url(
+    data_url: str | None, max_w: int, max_h: int, quality: int = 78
+) -> str | None:
+    """Tạo thumbnail JPEG nhỏ gọn cho bảng/PDF, giữ nguyên ảnh gốc khi đã nhỏ."""
+    if not data_url or not isinstance(data_url, str) or not data_url.startswith("data:image"):
+        return data_url
+    try:
+        encoded = data_url.split(",", 1)[1]
+        raw = base64.b64decode(encoded)
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None:
+            return data_url
+        h, w = img.shape[:2]
+        if w <= 0 or h <= 0:
+            return data_url
+        if w <= max_w and h <= max_h and len(data_url) <= 4500:
+            return data_url
+        scale = min(max_w / float(w), max_h / float(h), 1.0)
+        nw = max(1, int(round(w * scale)))
+        nh = max(1, int(round(h * scale)))
+        resized = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA) if scale < 1.0 else img
+        ok, buf = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+        if not ok:
+            return data_url
+        return "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
+    except Exception:
+        return data_url
+
+
 def format_record_row(record_id, record: dict) -> dict:
     direction = str(record.get("direction", "IN")).upper()
     parking_status = record.get("parking_status", "IN_PARKING")
@@ -671,6 +704,7 @@ def fetch_overview(
     known_stats: dict | None = None,
     include_stats_and_revenue: bool | None = None,
     sort_by: str = "",
+    thumbnails: bool = False,
 ):
     """Thống kê toàn bộ bảng + báo cáo doanh thu Ngày/Tháng/Năm (tùy chọn) + danh sách bản ghi phân trang."""
     if include_stats_and_revenue is not None:
@@ -787,7 +821,18 @@ def fetch_overview(
                 """,
                 [*params, effective_limit, effective_offset],
             )
-            records = [format_record_row(row["id"], row) for row in cursor.fetchall()]
+            records = []
+            for row in cursor.fetchall():
+                formatted = format_record_row(row["id"], row)
+                if thumbnails:
+                    formatted["plate_image"] = _make_thumbnail_data_url(
+                        formatted.get("plate_image"), 160, 80, 78
+                    )
+                    formatted["face_image"] = _make_thumbnail_data_url(
+                        formatted.get("face_image"), 96, 96, 78
+                    )
+                    formatted["is_thumbnail"] = True
+                records.append(formatted)
 
         return {
             "stats": stats_payload,
@@ -795,6 +840,32 @@ def fetch_overview(
             "matched": matched,
             "page": safe_page,
             "records": records,
+        }
+
+    return _run_read_query(_query)
+
+
+def fetch_record_images(record_id: int) -> dict | None:
+    """Lấy ảnh gốc chất lượng đầy đủ của một bản ghi từ MySQL."""
+    rec_id = int(record_id)
+
+    def _query(cursor):
+        cursor.execute(
+            """
+            SELECT id, plate_image, face_image
+            FROM plate_recognition_history
+            WHERE id = %s
+            LIMIT 1
+            """,
+            (rec_id,),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return None
+        return {
+            "id": int(row["id"]),
+            "plate_image": row.get("plate_image"),
+            "face_image": row.get("face_image"),
         }
 
     return _run_read_query(_query)
@@ -1111,7 +1182,24 @@ class WarmDatabaseMirror:
             "images_loaded": bool(images_loaded),
         }
         item["formatted"] = format_record_row(rec_id, item)
+        item["formatted_thumb"] = None
         return item
+
+    def _format_item(self, item: dict, thumbnails: bool = False) -> dict:
+        if not thumbnails:
+            return dict(item["formatted"])
+        cached_thumb = item.get("formatted_thumb")
+        if cached_thumb is None:
+            cached_thumb = dict(item["formatted"])
+            cached_thumb["plate_image"] = _make_thumbnail_data_url(
+                item.get("plate_image"), 160, 80, 78
+            )
+            cached_thumb["face_image"] = _make_thumbnail_data_url(
+                item.get("face_image"), 96, 96, 78
+            )
+            cached_thumb["is_thumbnail"] = True
+            item["formatted_thumb"] = cached_thumb
+        return dict(cached_thumb)
 
     def load_from_cursor(self, cursor) -> None:
         cursor.execute(
@@ -1213,6 +1301,7 @@ class WarmDatabaseMirror:
                 ):
                     existing["parking_status"] = "COMPLETED"
                     existing["formatted"] = format_record_row(existing["id"], existing)
+                    existing["formatted_thumb"] = None
 
             if direction == "IN":
                 emb = record.get("face_embedding")
@@ -1267,6 +1356,7 @@ class WarmDatabaseMirror:
                     evicted["face_image"] = None
                     evicted["images_loaded"] = False
                     evicted["formatted"] = format_record_row(evicted["id"], evicted)
+                    evicted["formatted_thumb"] = None
 
     @staticmethod
     def _compute_stats(items: list[dict], today_start: datetime) -> dict:
@@ -1391,6 +1481,43 @@ class WarmDatabaseMirror:
             "yearly": yearly_rows,
         }
 
+    def get_latest_commit_snapshot(
+        self, record_id: int, thumbnails: bool = True
+    ) -> dict | None:
+        rec_id = int(record_id)
+        with self._lock:
+            if not self.ready:
+                return None
+            target = self._by_id.get(rec_id)
+            if target is None:
+                return None
+            items = list(self._items)
+            rec_row = self._format_item(target, thumbnails=thumbnails)
+
+        vn_now = now_vn()
+        today_start = vn_now.replace(hour=0, minute=0, second=0)
+        return {
+            "record": rec_row,
+            "stats": self._compute_stats(items, today_start),
+            "revenue": self._compute_revenue(items, vn_now),
+        }
+
+    def get_record_images(self, record_id: int) -> tuple[bool, dict | None]:
+        rec_id = int(record_id)
+        with self._lock:
+            if not self.ready:
+                return False, None
+            item = self._by_id.get(rec_id)
+            if item is None:
+                return True, None
+            if not item.get("images_loaded"):
+                return False, None
+            return True, {
+                "id": item["id"],
+                "plate_image": item.get("plate_image"),
+                "face_image": item.get("face_image"),
+            }
+
     def query_overview(
         self,
         query: str = "",
@@ -1402,6 +1529,7 @@ class WarmDatabaseMirror:
         include_stats: bool = True,
         include_revenue: bool = False,
         sort_by: str = "",
+        thumbnails: bool = False,
     ) -> dict | None:
         with self._lock:
             if not self.ready:
@@ -1468,7 +1596,9 @@ class WarmDatabaseMirror:
             "revenue": revenue_report,
             "matched": matched,
             "page": safe_page,
-            "records": [dict(it["formatted"]) for it in page_slice],
+            "records": [
+                self._format_item(it, thumbnails=thumbnails) for it in page_slice
+            ],
         }
 
     def get_session_case(self, record_id: int) -> tuple[bool, dict | None]:

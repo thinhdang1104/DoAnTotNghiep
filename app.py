@@ -44,6 +44,8 @@ except ImportError:
     spaces = None
 
 import gradio as gr
+from starlette.middleware import Middleware
+from starlette.middleware.gzip import GZipMiddleware
 from main import (
     app as fastapi_app,
     state,
@@ -118,6 +120,15 @@ def _attach_fastapi_routes(gr_app) -> None:
         path = getattr(route, "path", None)
         if path and path not in skip_paths and path not in existing:
             gr_app.router.routes.insert(0, route)
+    try:
+        user_mw = getattr(gr_app, "user_middleware", None)
+        if isinstance(user_mw, list) and not any(
+            getattr(m, "cls", None) is GZipMiddleware for m in user_mw
+        ):
+            user_mw.append(Middleware(GZipMiddleware, minimum_size=1024))
+            gr_app.middleware_stack = gr_app.build_middleware_stack()
+    except Exception as error:  # noqa: BLE001
+        print(f"[WARN] Không gắn được GZipMiddleware vào Gradio app: {error}")
 
 
 if __name__ == "__main__":

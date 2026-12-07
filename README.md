@@ -23,20 +23,20 @@ Hệ thống tự động hóa quy trình kiểm soát phương tiện ra/vào b
 ### Tính năng nổi bật
 - **Giám sát 2 Camera AI thời gian thực (`Cam 1` & `Cam 2` chéo luồng đối xứng)**:
   - **Chọn đúng thiết bị theo tên**: Bấm **"Tìm camera"** để trình duyệt liệt kê tên thiết bị thực tế (`MediaDeviceInfo.label` từ Webcam laptop, USB Camera, DroidCam...) vào dropdown **Thiết bị camera** của từng ô `Cam 1` và `Cam 2`, mở chính xác bằng `deviceId: { exact }`, khóa trùng thiết bị giữa 2 ô và hỗ trợ bật/tắt độc lập từng camera.
-  - **Hiển thị & Tốc độ xử lý AI**: Luồng `<video>` xem trước hiển thị trực tiếp từ thiết bị trên trình duyệt kèm lớp phủ `<canvas>` vẽ Bounding Box; vòng gửi khung hình JPEG (`640px`) lên Backend AI xử lý được điều tiết định kỳ mỗi `140 ms` (tối đa $\approx 7.1$ lượt suy luận/giây, tự động bỏ qua nhịp nếu yêu cầu trước chưa hoàn tất để không gây nghẽn mạng).
+  - **Hiển thị & Tốc độ xử lý AI**: Luồng `<video>` xem trước hiển thị trực tiếp từ thiết bị trên trình duyệt kèm lớp phủ `<canvas>` vẽ Bounding Box; vòng gửi khung hình JPEG tự điều tiết theo chu kỳ `115 ms` (tối thiểu nghỉ `25 ms`), gộp batch YOLOv8 cho cả 2 camera (`PLATE_IMGSZ = 512`, `CHAR_IMGSZ = 320`) và tự bỏ qua nhịp nếu lượt suy luận trước chưa xong để tránh nghẽn mạng.
 - **Nhận diện Biển số xe Việt Nam 2 giai đoạn (YOLOv8)**:
   - Model 1 (`weights/plate_best.pt`): Phát hiện vùng biển số xe máy trong khung hình.
   - Model 2 (`weights/chars_best.pt`): Phân đoạn và đọc 31 lớp ký tự OCR (`0-9`, `A-Z`), gom dòng thông minh cho biển số xe máy 2 dòng và 1 dòng, hậu xử lý chuẩn định dạng Việt Nam (VD: `59V1-79379`, `30T4-1975`).
 - **Xác thực Khuôn mặt Sinh trắc học (FaceNet 512-D)**:
   - Sử dụng **MTCNN** phát hiện khuôn mặt và **InceptionResnetV1 (`vggface2`)** trích xuất vector đặc trưng `512` chiều chuẩn hóa L2, kết hợp đo độ sắc nét Laplacian trên vùng lõi khuôn mặt (`inner 70%`, ngưỡng sàn `15.0`, ngưỡng chuẩn `22.0`).
   - Tự động tính độ tương đồng **Cosine Similarity** giữa khuôn mặt lúc gửi xe và lúc lấy xe (ngưỡng an toàn $\ge 0.65$). Nếu thấp hơn ngưỡng, hệ thống tự động kích hoạt **Cảnh báo lệch khuôn mặt** ngay tại ô Top-up trên thanh tiêu đề để bảo vệ chọn **Cho phép ra** hoặc **Từ chối**.
-- **Cơ chế Chốt 2 Pha đối xứng (Symmetric Two-Phase Latch — `4.0 giây`) & Chỉ báo thành công sau khi MySQL commit**:
-  - Bất kỳ camera nào (`Cam 1` hoặc `Cam 2`) đạt đồng thuận biển số trước ($\ge 3$ mẫu, tỷ lệ $\ge 70\%$ trong cửa sổ `3.0 giây`) thì **camera đối diện (`3 - plate_cam`)** bắt buộc xác thực khuôn mặt người lái trong vòng `4.0 giây`.
-  - Hệ thống chỉ khóa cooldown và thông báo **VÀO / RA BÃI THÀNH CÔNG** sau khi bản ghi đã được commit thành công vào cơ sở dữ liệu **MySQL**.
+- **Cơ chế Chốt 2 Pha đối xứng, Đồng bộ tức thì & Tối ưu hiệu năng**:
+  - Bất kỳ camera nào (`Cam 1` hoặc `Cam 2`) đạt đồng thuận biển số trước (`Majority Voting >= 3 mẫu, >= 70%` trong cửa sổ `3.0 giây`, hoặc chốt nhanh **Fast-Confirm `>= 2` mẫu** với độ tin cậy ký tự trung bình $\ge 0.75$) thì **camera đối diện (`3 - plate_cam`)** xác thực khuôn mặt (bao gồm tận dụng vùng đệm trước lúc chốt `1.80 giây`, tối đa chờ `4.0 giây`).
+  - Chỉ khóa cooldown (`6.0 giây` chuyển chiều Vào↔Ra, `20.0 giây` lặp lại cùng chiều) và thông báo **VÀO / RA BÃI THÀNH CÔNG** sau khi bản ghi đã commit lên **MySQL**; đồng thời đồng bộ ngay vào bộ nhớ đệm ấm `WarmDatabaseMirror` trên RAM, đẩy `latest_commit` về trình duyệt để cập nhật bảng lịch sử & doanh thu **tức thì `0 ms`** trước khi chuyển tab, kết hợp nén **GZip** và thumbnail nhẹ cho danh sách/PDF (ảnh gốc chất lượng `92` vẫn giữ nguyên trong MySQL và tự tải khi mở modal chi tiết).
 - **Quản lý Lịch sử, Xử lý tình huống mất xe & Xuất báo cáo PDF**:
-  - **Lịch sử & Quản lý**: Tìm kiếm theo biển số xe, lọc theo 4 trạng thái (*Tất cả / Đang gửi trong bãi / Lượt vào / Lượt ra*), phân trang trực quan và nút **Xuất PDF** báo cáo lịch sử.
-  - **Xử lý tình huống mất xe**: Bấm **"Tra cứu mất xe"** (hoặc bấm vào ảnh cắt) trên bất kỳ dòng nào để hệ thống truy vấn trực tiếp MySQL theo `id` và `entry_record_id`, đối chiếu song song 3 khối thông tin: **(1) Check-in lúc gửi xe**, **(2) Check-out lúc lấy xe**, và **(3) Ảnh khuôn mặt Người lấy xe** kèm nút **Xuất PDF biên bản**.
-  - **Quản lý Doanh thu**: Tự động tính phí **`2.000 VNĐ / lượt`** ở chiều vào (`IN`), thống kê theo **Hôm nay / Tháng này / Năm nay / Tổng tích lũy**, bảng chi tiết theo **Ngày / Tháng / Năm** kèm nút **Xuất PDF** báo cáo doanh thu.
+  - **Lịch sử & Quản lý**: Tìm kiếm theo biển số xe, lọc theo 4 trạng thái (*Tất cả / Đang gửi trong bãi / Lượt vào / Lượt ra*), đánh dấu nhãn **`Ra bãi` màu đỏ** cho các lượt lệch mặt được duyệt và bấm tiêu đề cột **`Luồng`** ở tab *Lượt ra* để sắp xếp lệch/khớp; phân trang, tải trước ngầm trang tiếp theo và nút **Xuất PDF** báo cáo lịch sử.
+  - **Xem ảnh nhanh & Xử lý tình huống mất xe**: Bấm trực tiếp vào **ảnh cắt** để xem nhanh thông tin và ảnh gốc của riêng lượt đó (1 cột, không có nút PDF); bấm **"Tra cứu mất xe"** để đối chiếu song song 3 khối thông tin **(1) Check-in lúc gửi xe**, **(2) Check-out lúc lấy xe**, và **(3) Ảnh khuôn mặt Người lấy xe** kèm nút **Xuất PDF biên bản**.
+  - **Quản lý Doanh thu**: Tự động tính phí **`2.000 VNĐ / lượt`** ở chiều vào (`IN`), bấm trực tiếp 3 thẻ KPI (**Doanh thu hôm nay / Tháng này / Năm nay**) để chuyển đổi bảng chi tiết theo **Ngày / Tháng / Năm** (kèm thẻ **Tổng doanh thu tích lũy**), có phân trang và nút **Xuất PDF** báo cáo doanh thu.
 
 ---
 
@@ -73,7 +73,7 @@ Hai file trọng số trong thư mục [`weights/`](weights/) được huấn lu
 
 > **Chú thích quan trọng về ý nghĩa Metric khi báo cáo**:
 > - Các chỉ số `Precision`, `Recall`, `mAP@50`, `mAP@50-95` ở bảng trên là **chỉ số phát hiện mức Bounding Box của từng mô hình trên tập Validation** (với `chars_best.pt` là độ chính xác phát hiện và phân loại **từng ký tự riêng lẻ**, chưa phải tỷ lệ đọc đúng trọn vẹn cả chuỗi biển số).
-> - Ở mức vận hành toàn hệ thống bãi giữ xe (*end-to-end plate recognition*), để một biển số được chốt hợp lệ, toàn bộ các ký tự trên biển phải được đọc đúng, vượt qua bước kiểm tra quy tắc định dạng biển số Việt Nam và đạt đồng thuận đa số (`Majority Voting >= 3 mẫu, >= 70%`) kết hợp xác thực khuôn mặt FaceNet (`Cosine Similarity >= 65%`). Khi đánh giá thực nghiệm ngoài thực tế, cần ghi nhận thêm **tỷ lệ đọc đúng toàn bộ biển số (end-to-end accuracy)**, **thời gian trung bình chốt 1 lượt xe** và **tỷ lệ lượt phải quét lại**.
+> - Ở mức vận hành toàn hệ thống bãi giữ xe (*end-to-end plate recognition*), để một biển số được chốt hợp lệ, toàn bộ các ký tự trên biển phải được đọc đúng, vượt qua bước kiểm tra quy tắc định dạng biển số Việt Nam và đạt đồng thuận đa số (`Majority Voting >= 3 mẫu, >= 70%` hoặc `Fast-Confirm >= 2 mẫu` với độ tin cậy ký tự $\ge 0.75$) kết hợp xác thực khuôn mặt FaceNet (`Cosine Similarity >= 65%`). Khi đánh giá thực nghiệm ngoài thực tế, cần ghi nhận thêm **tỷ lệ đọc đúng toàn bộ biển số (end-to-end accuracy)**, **thời gian trung bình chốt 1 lượt xe** và **tỷ lệ lượt phải quét lại**.
 
 ---
 
@@ -82,9 +82,10 @@ Hai file trọng số trong thư mục [`weights/`](weights/) được huấn lu
 ```text
 ├── main.py                  # FastAPI Backend, luồng xử lý 2 Camera AI, Two-Phase Latch & REST API
 ├── face_service.py          # Module AI Khuôn mặt (MTCNN + InceptionResnetV1 512-D & Cosine Similarity)
-├── database.py              # Tầng lưu trữ & truy vấn MySQL (Lịch sử, Đối chiếu phiên mất xe, Doanh thu)
-├── app.py                   # Entrypoint tích hợp Gradio + FastAPI cho Hugging Face Spaces (ZeroGPU)
+├── database.py              # Tầng lưu trữ MySQL & WarmDatabaseMirror (Lịch sử, Đối chiếu mất xe, Doanh thu, Thumbnail)
+├── app.py                   # Entrypoint tích hợp Gradio + FastAPI cho Hugging Face Spaces (ZeroGPU + GZip)
 ├── deploy_hf.py             # Script đẩy mã nguồn & trọng số lên Hugging Face Space (nhập token ẩn qua getpass)
+├── deploy_huggingface.bat   # Shortcut chạy nhanh deploy_hf.py trên Windows
 ├── datasets/
 │   ├── plates/data.yaml     # Cấu hình tập dữ liệu phát hiện biển số (1 class: plate, 704/200/101 ảnh)
 │   └── chars/data.yaml      # Cấu hình tập dữ liệu phân đoạn ký tự OCR (31 classes, 2675/764/380 ảnh)
@@ -97,7 +98,10 @@ Hai file trọng số trong thư mục [`weights/`](weights/) được huấn lu
 ├── frontend/
 │   ├── index.html           # Giao diện Web (2 Camera nhận diện, Lịch sử & Quản lý, Quản lý doanh thu)
 │   ├── styles.css           # Thiết kế giao diện Dark Mode
-│   └── app.js               # Chọn thiết bị WebRTC theo tên, Top-up thông báo, Tra cứu mất xe & Xuất PDF
+│   └── app.js               # WebRTC chọn thiết bị theo tên, đồng bộ tức thì 0 ms, Tra cứu mất xe & Xuất PDF
+├── tests/
+│   └── test_core_logic.py   # Bộ 17 unit test kiểm chứng logic chuẩn hóa biển số, FaceNet, Latch & Cache
+├── packages.txt             # Thư viện hệ thống Linux (libgl1, libglib2.0-0) cho OpenCV trên Hugging Face Space
 ├── requirements.txt         # Danh sách thư viện Python kèm dải phiên bản đã kiểm chứng
 └── .env.example             # Mẫu cấu hình biến môi trường kết nối MySQL
 ```
@@ -136,7 +140,13 @@ python -m uvicorn main:app --host 127.0.0.1 --port 8000
 ```
 Mở trình duyệt truy cập: **`http://127.0.0.1:8000`**, bấm **"Tìm camera"**, cấp quyền truy cập camera trên trình duyệt và chọn thiết bị từ dropdown cho **Cam 1** và **Cam 2**.
 
-### Bước 4: Đẩy bản cập nhật lên Hugging Face Space (Tùy chọn)
+### Bước 4: Chạy kiểm thử tự động Unit Test (Tùy chọn)
+Bộ test trong [`tests/test_core_logic.py`](tests/test_core_logic.py) kiểm chứng độc lập các hàm chuẩn hóa biển số, bỏ phiếu đa số, đối chiếu FaceNet, cơ chế Latch và `WarmDatabaseMirror` (không cần kết nối MySQL):
+```bash
+python -m unittest discover -s tests -v
+```
+
+### Bước 5: Đẩy bản cập nhật lên Hugging Face Space (Tùy chọn)
 Khi cần cập nhật mã nguồn và trọng số lên Hugging Face Space (`MinhThinh/DoAn`), cài thêm `huggingface_hub` và chạy [`deploy_hf.py`](deploy_hf.py):
 ```bash
 pip install huggingface_hub

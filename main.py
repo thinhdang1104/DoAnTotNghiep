@@ -27,6 +27,7 @@ from database import (
     WarmDatabaseMirror,
     fetch_overview,
     fetch_parking_session_case,
+    fetch_record_images,
     find_active_parking_session,
     initialize_database,
     insert_plate_record,
@@ -456,6 +457,7 @@ class SystemState:
         self.database_ready = False
         self.database_error: str | None = None
         self.records_version = 0
+        self.last_committed_event: dict | None = None
         self.warm_mirror = WarmDatabaseMirror()
         self.overview_cache: dict[tuple, dict] = {}
         self.overview_summary_cache: dict[tuple, dict] = {}
@@ -560,6 +562,7 @@ class SystemState:
         include_records: bool = True,
         include_revenue: bool | None = None,
         sort_by: str = "",
+        thumbnails: bool = False,
     ) -> dict | None:
         effective_include_revenue = (
             bool(include_revenue) if include_revenue is not None else (not include_records)
@@ -582,6 +585,7 @@ class SystemState:
                 int(page),
                 int(page_size),
                 bool(include_records),
+                bool(thumbnails),
             )
             cached = self.overview_cache.get(key)
             summary_key = (today_str, ver)
@@ -618,6 +622,7 @@ class SystemState:
             include_stats=need_stats,
             include_revenue=need_revenue,
             sort_by=safe_sort,
+            thumbnails=bool(thumbnails),
         )
         if overview is None:
             overview = fetch_overview(
@@ -631,6 +636,7 @@ class SystemState:
                 include_revenue=need_revenue,
                 known_stats=cached_stats,
                 sort_by=safe_sort,
+                thumbnails=bool(thumbnails),
             )
 
         # Luôn gắn stats & revenue đã có trong cache trước khi return (kể cả khi records_version vừa tăng giữa chừng)
@@ -685,11 +691,14 @@ class SystemState:
         except (DatabaseConfigurationError, DatabaseOperationError) as error:
             self._set_db_status(False, str(error))
             raise
+        with self.lock:
+            self.last_committed_event = None
         self._set_db_status(True, None)
         self._bump_version()
 
     def _store_record(self, record: dict) -> bool:
         inserted_to_db = False
+        new_id = None
         with self.db_write_lock:
             try:
                 new_id, match_score = insert_plate_record(record)
@@ -703,8 +712,18 @@ class SystemState:
                 self._set_db_status(False, str(error))
                 print(f"[WARN] Không thể ghi bản ghi vào MySQL: {error}")
 
-        if inserted_to_db:
-            self._bump_version()
+            if inserted_to_db:
+                self._bump_version()
+                if new_id is not None:
+                    snap = self.warm_mirror.get_latest_commit_snapshot(
+                        int(new_id), thumbnails=True
+                    )
+                    if snap is not None:
+                        with self.lock:
+                            self.last_committed_event = {
+                                "version": self.records_version,
+                                **snap,
+                            }
         return inserted_to_db
 
     def _db_reconnect_loop(self) -> None:
@@ -764,6 +783,7 @@ class SystemState:
             if approve:
                 # Giữ nguyên security_alert cho đến khi _store_record() trả True; đặt cờ alert_resolving chống bấm/quét trùng
                 self.alert_resolving = True
+                prev_ver = self.records_version
                 record_to_save = dict(alert["record"])
             else:
                 self.security_alert = None
@@ -824,7 +844,7 @@ class SystemState:
                 "status": "approved",
                 "message": msg,
                 "type": "warn",
-                "camera_status": self.get_status_payload(),
+                "camera_status": self.get_status_payload(known_version=prev_ver),
             }
         return {"status": "none", "message": ""}
 
@@ -911,7 +931,10 @@ class SystemState:
             return None
 
     def ingest_browser_frames(
-        self, cam1_b64: str | None, cam2_b64: str | None
+        self,
+        cam1_b64: str | None,
+        cam2_b64: str | None,
+        known_version: int = -1,
     ) -> dict:
         if self.writer_stop.is_set():
             return {"active": False}
@@ -939,7 +962,7 @@ class SystemState:
                 "processed": False,
                 "cam1_boxes": b1_boxes,
                 "cam2_boxes": b2_boxes,
-                "status": self.get_status_payload(),
+                "status": self.get_status_payload(known_version=known_version),
             }
         try:
             self._process_dual_frames(session_id, frame1, frame2)
@@ -957,7 +980,7 @@ class SystemState:
             "processed": True,
             "cam1_boxes": b1_boxes,
             "cam2_boxes": b2_boxes,
-            "status": self.get_status_payload(),
+            "status": self.get_status_payload(known_version=known_version),
         }
 
     def _analyze_single_cam_frame(
@@ -1775,7 +1798,7 @@ class SystemState:
         threading.Thread(target=self._init_db_bg, daemon=True).start()
         threading.Thread(target=self._init_models_bg, daemon=True).start()
 
-    def get_status_payload(self) -> dict:
+    def get_status_payload(self, known_version: int = -1) -> dict:
         now = time.monotonic()
         with self.lock:
             cam1_status = _serialize_cam_unit(self.cams[1])
@@ -1810,7 +1833,7 @@ class SystemState:
             ):
                 self.gate_feedback = None
 
-            return {
+            payload = {
                 "running": self.running,
                 "committing": bool(self.committing_plates),
                 "cam1": cam1_status,
@@ -1827,6 +1850,13 @@ class SystemState:
                 "models_ready": self.models_ready,
                 "face_match_threshold": FACE_MATCH_THRESHOLD,
             }
+            if (
+                known_version >= 0
+                and self.last_committed_event is not None
+                and int(self.last_committed_event.get("version", -1)) > int(known_version)
+            ):
+                payload["latest_commit"] = self.last_committed_event
+            return payload
 
 
 state = SystemState()
@@ -1852,6 +1882,7 @@ app.add_middleware(GZipMiddleware, minimum_size=1024)
 class BrowserDualFrameRequest(BaseModel):
     cam1_image: str | None = None
     cam2_image: str | None = None
+    known_version: int = -1
 
 
 class ResolveAlertRequest(BaseModel):
@@ -1900,8 +1931,8 @@ def _serialize_cam_unit(cam: CameraUnitState) -> dict:
 
 
 @app.get("/api/camera/status")
-def get_camera_status():
-    return state.get_status_payload()
+def get_camera_status(known_version: int = -1):
+    return state.get_status_payload(known_version=known_version)
 
 
 @app.post("/api/camera/cancel-latch")
@@ -1940,7 +1971,9 @@ def api_stop_single_camera(cam_id: int):
 
 @app.post("/api/camera/browser-frame")
 def api_browser_frame(req: BrowserDualFrameRequest):
-    return state.ingest_browser_frames(req.cam1_image, req.cam2_image)
+    return state.ingest_browser_frames(
+        req.cam1_image, req.cam2_image, known_version=req.known_version
+    )
 
 
 @app.post("/api/camera/stop")
@@ -1959,6 +1992,7 @@ def get_management_overview(
     include_records: bool = True,
     include_revenue: bool | None = None,
     sort: str = "",
+    thumbnails: bool = False,
 ):
     safe_limit = max(1, min(int(limit), 1000)) if limit is not None else None
     safe_page = max(1, int(page))
@@ -1980,6 +2014,7 @@ def get_management_overview(
                 include_records=include_records,
                 include_revenue=include_revenue,
                 sort_by=safe_sort,
+                thumbnails=thumbnails,
             )
         except (DatabaseConfigurationError, DatabaseOperationError) as error:
             state._set_db_status(False, str(error))
@@ -1995,6 +2030,21 @@ def get_management_overview(
             "records": overview["records"] if overview else [],
             "records_version": state.records_version,
         }
+
+
+@app.get("/api/management/record/{record_id}/images")
+def get_record_full_images(record_id: int):
+    try:
+        handled, images = state.warm_mirror.get_record_images(record_id)
+        if not handled:
+            images = fetch_record_images(record_id)
+        if images is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy bản ghi.")
+        state._set_db_status(True, None)
+        return images
+    except (DatabaseConfigurationError, DatabaseOperationError) as error:
+        state._set_db_status(False, str(error))
+        raise HTTPException(status_code=503, detail=str(error)) from error
 
 
 @app.get("/api/management/session-case/{record_id}")

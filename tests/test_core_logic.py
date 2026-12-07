@@ -1,9 +1,11 @@
+import base64
 import sys
 import threading
 import unittest
 from unittest import mock
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -718,6 +720,72 @@ class TestSystemStateRegressions(unittest.TestCase):
             self.assertEqual([r["ID"] for r in ov_mis_first["records"]], [103, 102])
             self.assertEqual([r["ID"] for r in ov_mat_first["records"]], [102, 103])
             mock_fetch_ov.assert_not_called()
+
+        st.stop_db_writer()
+
+    def test_warm_mirror_thumbnails_preserve_full_resolution_and_piggyback_commit(self):
+        """Kiểm chứng thumbnail nhẹ cho bảng/PDF, giữ ảnh gốc cho modal/DB và đẩy latest_commit 0 ms."""
+        rng = np.random.default_rng(42)
+        plate_img = rng.integers(0, 255, size=(180, 320, 3), dtype=np.uint8)
+        face_img = rng.integers(0, 255, size=(320, 320, 3), dtype=np.uint8)
+        _, p_buf = cv2.imencode(".jpg", plate_img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+        _, f_buf = cv2.imencode(".jpg", face_img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+        full_plate_b64 = "data:image/jpeg;base64," + base64.b64encode(p_buf.tobytes()).decode("ascii")
+        full_face_b64 = "data:image/jpeg;base64," + base64.b64encode(f_buf.tobytes()).decode("ascii")
+
+        st = main.SystemState()
+        st.database_ready = True
+        st.warm_mirror._items = []
+        st.warm_mirror._by_id = {}
+        st.warm_mirror._active_sessions = {}
+        st.warm_mirror.ready = True
+
+        emb_vec = [0.05] * 512
+        now_dt = database.now_vn()
+        with mock.patch("main.insert_plate_record", return_value=(501, None)):
+            rec_in = {
+                "plate_number": "59A1-55555",
+                "direction": "IN",
+                "fee_amount": 2000,
+                "recognized_at": now_dt,
+                "vote_count": 3,
+                "sample_count": 3,
+                "consensus_rate": 1.0,
+                "face_detected": True,
+                "face_confidence": 0.98,
+                "face_embedding": emb_vec,
+                "plate_image": full_plate_b64,
+                "face_image": full_face_b64,
+                "camera_index": 0,
+            }
+            self.assertTrue(st._store_record(rec_in))
+
+        # 1) Bảng/PDF yêu cầu thumbnails=True -> nhỏ hơn ảnh gốc và gắn cờ is_thumbnail=True
+        ov_thumb = st.get_cached_overview("", "all", page=1, page_size=10, thumbnails=True)
+        row_thumb = ov_thumb["records"][0]
+        self.assertTrue(row_thumb.get("is_thumbnail"))
+        self.assertLess(len(row_thumb["plate_image"]), len(full_plate_b64))
+        self.assertLess(len(row_thumb["face_image"]), len(full_face_b64))
+
+        # 2) Modal/DB giữ nguyên ảnh gốc chất lượng 92 không suy giảm
+        handled, full_imgs = st.warm_mirror.get_record_images(501)
+        self.assertTrue(handled)
+        self.assertEqual(full_imgs["plate_image"], full_plate_b64)
+        self.assertEqual(full_imgs["face_image"], full_face_b64)
+        case_data = st.get_cached_session_case(501)
+        self.assertEqual(case_data["checkin_row"]["plate_image"], full_plate_b64)
+        self.assertEqual(case_data["checkin_row"]["face_image"], full_face_b64)
+
+        # 3) Status payload đẩy kèm latest_commit khi client ở version cũ, bỏ qua khi đã khớp version
+        st_stale = st.get_status_payload(known_version=0)
+        self.assertIn("latest_commit", st_stale)
+        self.assertEqual(st_stale["latest_commit"]["version"], st.records_version)
+        self.assertEqual(st_stale["latest_commit"]["record"]["ID"], 501)
+        self.assertTrue(st_stale["latest_commit"]["record"].get("is_thumbnail"))
+        self.assertEqual(st_stale["latest_commit"]["stats"]["total_records"], 1)
+
+        st_fresh = st.get_status_payload(known_version=st.records_version)
+        self.assertNotIn("latest_commit", st_fresh)
 
         st.stop_db_writer()
 
